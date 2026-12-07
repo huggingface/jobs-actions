@@ -21,6 +21,7 @@ import logging
 from contextlib import asynccontextmanager, suppress
 from typing import Any
 
+import httpx
 from fastapi import FastAPI, HTTPException, Request
 
 from . import __version__
@@ -31,6 +32,10 @@ from .hf_jobs import HFJobsClient
 from .runners import QueuedJob, Runner, RunnerTracker
 
 log = logging.getLogger("jobs_actions.dispatcher")
+
+# GitHub can 404 a job for a few seconds after its `queued` webhook. Seconds
+# to wait before each retry; the total stays under the 10s webhook timeout.
+JOB_LOOKUP_RETRY_DELAYS: tuple[float, ...] = (1, 2, 3)
 
 def _state(request: Request) -> dict[str, Any]:
     return request.app.state.deps
@@ -153,6 +158,33 @@ def make_app(settings: Settings | None = None) -> FastAPI:
     return app
 
 
+async def _lookup_queued_job(
+    gh: GitHubAppClient, repo: str, job_id: int, token: str, wj: dict[str, Any]
+) -> dict[str, Any]:
+    """The job's current state, retrying while GitHub still 404s it.
+
+    Right after the `queued` webhook the API may not know the job yet. Failing
+    here would 500 the delivery, which GitHub does not redeliver, so the job
+    would wait forever: a repo with one job per run never gets a runner. If it
+    is still 404 after the retries, trust the webhook payload, which says
+    the job is queued.
+    """
+    for delay in (*JOB_LOOKUP_RETRY_DELAYS, None):
+        try:
+            return await gh.workflow_job(repo, job_id, token)
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code != 404:
+                raise
+            if delay is None:
+                break
+            await asyncio.sleep(delay)
+    log.warning(
+        "workflow job still 404 after retries, trusting the queued webhook",
+        extra={"repo": repo, "gh_job_id": job_id},
+    )
+    return wj
+
+
 async def _handle_workflow_job(
     payload: dict[str, Any],
     *,
@@ -215,7 +247,7 @@ async def _handle_workflow_job(
         if (repo.lower(), job_id) in tracker.queued:
             return {"ok": True, "skipped": "runner already provisioned"}
         inst_token = await gh.installation_token(installation_id)
-        current = await gh.workflow_job(repo, job_id, inst_token)
+        current = await _lookup_queued_job(gh, repo, job_id, inst_token, wj)
         if current["status"] != "queued":
             return {"ok": True, "skipped": "job no longer queued"}
         tracker.queued[(repo.lower(), job_id)] = QueuedJob(
