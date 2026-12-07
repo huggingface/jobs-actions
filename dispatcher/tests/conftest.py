@@ -11,6 +11,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Any
 
+import httpx
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -71,10 +72,20 @@ class FakeGH:
         return self.runner_tokens_by_repo[repo]
 
     job_status: str = "queued"
+    # HTTP status codes the next workflow_job calls fail with, in order
+    job_lookup_errors: list[int] = field(default_factory=list)
+    job_lookups: int = 0
     registered_runners: list[dict] = field(default_factory=list)
     removals: list[int] = field(default_factory=list)
 
     async def workflow_job(self, repo, job_id, token):
+        self.job_lookups += 1
+        if self.job_lookup_errors:
+            code = self.job_lookup_errors.pop(0)
+            request = httpx.Request("GET", f"https://api.github.com/repos/{repo}/actions/jobs/{job_id}")
+            raise httpx.HTTPStatusError(
+                f"{code}", request=request, response=httpx.Response(code, request=request)
+            )
         return {"status": self.job_status}
 
     async def runners(self, repo, token):

@@ -6,6 +6,9 @@ already wired in, so we can exercise the full webhook path.
 
 from __future__ import annotations
 
+import httpx
+import pytest
+
 from dispatcher.tests.helpers import encode, sign, workflow_job_payload
 
 
@@ -441,3 +444,32 @@ def test_requeued_job_retains_demand_while_original_runner_is_busy(client, fake_
     client.portal.call(tracker.recover, fake_gh, fake_hf)
     assert len(fake_hf.dispatches) == 2
     assert fake_hf.dispatches[-1]["runner_name"] != "hfjobs-100-200"
+
+
+def test_queued_job_404_is_retried_then_dispatched(client, fake_gh, fake_hf, monkeypatch):
+    # GitHub can 404 a job for a few seconds after its queued webhook
+    monkeypatch.setattr("dispatcher.app.JOB_LOOKUP_RETRY_DELAYS", (0, 0, 0))
+    fake_gh.job_lookup_errors = [404, 404]
+    r = _post(client, workflow_job_payload())
+    assert r.status_code == 200, r.text
+    assert fake_gh.job_lookups == 3
+    assert len(fake_hf.dispatches) == 1
+
+
+def test_queued_job_still_404_trusts_the_webhook(client, fake_gh, fake_hf, monkeypatch):
+    # a 500 here is never redelivered, so the job would wait forever
+    monkeypatch.setattr("dispatcher.app.JOB_LOOKUP_RETRY_DELAYS", (0, 0, 0))
+    fake_gh.job_lookup_errors = [404] * 10
+    r = _post(client, workflow_job_payload())
+    assert r.status_code == 200, r.text
+    assert fake_gh.job_lookups == 4
+    assert len(fake_hf.dispatches) == 1
+
+
+def test_queued_job_lookup_other_errors_are_not_retried(client, fake_gh, fake_hf, monkeypatch):
+    monkeypatch.setattr("dispatcher.app.JOB_LOOKUP_RETRY_DELAYS", (0, 0, 0))
+    fake_gh.job_lookup_errors = [500]
+    with pytest.raises(httpx.HTTPStatusError):
+        _post(client, workflow_job_payload())
+    assert fake_gh.job_lookups == 1
+    assert not fake_hf.dispatches
